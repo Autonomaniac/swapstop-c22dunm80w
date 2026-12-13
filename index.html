@@ -165,6 +165,7 @@ button:disabled{opacity:.6;cursor:wait}
 .cond button{min-height:56px;border:3px solid var(--ink);border-radius:12px;background:var(--paper);color:var(--ink);font:700 1rem var(--font);cursor:pointer;padding:8px}
 .cond button[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
 .condline{font-weight:700}
+.shelfnow{display:grid;gap:10px;margin-block:18px}.shelfnow h2,.shelfnow p{margin:0}
 /* Photos waiting to send, and the home-screen tip */
 .waiting{background:#fff6d6;color:#1b1e22;border:2px solid #e0a400;border-radius:12px;padding:12px 14px;display:grid;gap:8px}
 .tip{background:var(--tint);border:2px solid var(--line);border-radius:14px;padding:14px 16px;display:grid;gap:10px}
@@ -438,10 +439,9 @@ async function addBaseMap(map){
   }
 }
 
-// ---- How fresh each stop's latest photo is, for the map colours.
+// ---- Each stop's latest photo time and shelf condition, for the map popups.
+// (Until 13 Dec the photo age also coloured the dots; Ben switched the map to found / not found.)
 async function getFreshness(){ const {data}=await sb.rpc("stop_freshness"); const m=new Map(); (data||[]).forEach(r=>m.set(r.stop_id,r)); return m; }
-const AGE={fresh:"#3f9b4a",month:"#e0a400",none:"#d6303b"};
-const ageColour=seen=>{ if(!seen) return AGE.none; const d=(Date.now()-new Date(seen))/864e5; return d<8?AGE.fresh:d<31?AGE.month:AGE.none; };
 const CONDITION_LABEL={full:"Well stocked",needs_books:"Needs more books",empty:"Shelf is empty",damaged:"Wet or damaged"};
 
 // ---- Photos waiting to send. Kept on the phone (IndexedDB) until there's signal, then sent automatically.
@@ -566,7 +566,7 @@ const SCREENS={
   view.innerHTML=`<h1>Book stops</h1>
    <p class="lede" id="mapnote">Finding where you are…</p>
    <div id="map" role="region" aria-label="Map of book stops"></div>
-   <div class="legend"><span><i style="background:#3f9b4a"></i>Photo this week</span><span><i style="background:#e0a400"></i>Photo this month</span><span><i style="background:#d6303b"></i>No recent photo</span><span><i style="background:#fff;box-shadow:0 0 0 3px #f2b705"></i>You found it</span><span><i style="background:#2f73d9"></i>You</span></div>
+   <div class="legend"><span><i style="background:#d6303b"></i>Not found yet</span><span><i style="background:#fff;box-shadow:0 0 0 3px #f2b705"></i>You found it</span><span><i style="background:#2f73d9"></i>You</span></div>
    <p class="small">Tap a dot to see the stop. Pinch or use + and − to zoom. Planning a trip? Move the map there and tap the button below.</p>
    <button class="big plain" id="here-list">List the stops in this part of the map</button>
    <h2 id="listhead" hidden></h2>
@@ -597,10 +597,11 @@ const SCREENS={
    const r=L.canvas({padding:.5,tolerance:16});
    const found=new Set(myFinds());
    for(const s of stops){
-    const f=fresh.get(s.id), col=ageColour(f?.seen), got=found.has(s.id);
-    // Stops this phone has found get a thick gold ring.
-    s._m=L.circleMarker([s.lat,s.lon],{renderer:r,radius:got?9:f?8:6,weight:got?4:2,color:got?"#f2b705":"#ffffff",fillColor:col,fillOpacity:1})
-     .bindPopup(`<b>${esc(s.name)}</b><br>${esc(KIND_LABEL[s.kind]||"")}${s.place?", "+esc(s.place):""}<br>${f?`Photo ${when(f.seen)}`:"No photo yet"}${f?.condition?`<br>${CONDITION_LABEL[f.condition]}`:""}<button class="pop-open" data-stop="${esc(s.id)}">Open this stop</button>`)
+    const f=fresh.get(s.id), got=found.has(s.id);
+    // Ben, 13 Dec: the map is your own progress. Every stop is red until THIS phone finds it,
+    // then white with a thick gold ring for good. Photo age no longer colours the dots (it's in the popup).
+    s._m=L.circleMarker([s.lat,s.lon],{renderer:r,radius:got?9:7,weight:got?4:2,color:got?"#f2b705":"#ffffff",fillColor:got?"#ffffff":"#d6303b",fillOpacity:1})
+     .bindPopup(`<b>${esc(s.name)}</b><br>${esc(KIND_LABEL[s.kind]||"")}${s.place?", "+esc(s.place):""}<br>${f?.seen?`Photo ${when(f.seen)}`:"No photo yet"}${f?.condition?`<br>${CONDITION_LABEL[f.condition]}`:""}<button class="pop-open" data-stop="${esc(s.id)}">Open this stop</button>`)
      .addTo(map);
    }
   })();
@@ -636,13 +637,25 @@ const SCREENS={
   let pn=0; const gallery=visits.map((x,k)=>`${(x.photo_paths||[]).map(p=>{ pn++; return `<div class="photo" role="button" tabindex="0" data-ph aria-label="Photo ${pn} of this stop. Tap to make it bigger"><img src="${photoUrl(p)}" alt="Photo ${pn} of this stop"${k?' loading="lazy"':""}></div>`; }).join("")}
      <p class="caption">${(x.photo_paths||[]).length>1?"Photos":"Photo"} taken ${when(x.taken_at||x.created_at)}.${k?"":" Tap a photo to make it bigger."} <button class="linkish" data-rv="${x.id}">Report ${(x.photo_paths||[]).length>1?"these photos":"this photo"}</button></p>`).join("");
   const {data:finds}=await safe(sb.rpc("stop_finds",{p_stop:s.id}));
+  // Newest shelf condition from a photo visit OR a no-photo tap (migration 008). Falls back to the newest visit's.
+  const {data:condRows}=await safe(sb.rpc("stop_condition",{p_stop:s.id}));
+  const cond=(condRows&&condRows[0])||(v&&v.condition?{condition:v.condition,at:v.taken_at||v.created_at}:null);
   const mine=myFinds().includes(s.id);
   const where=`${esc(KIND_LABEL[s.kind]||"")}${s.place?", "+esc(s.place):""}${s.metres!=null?" · "+dist(s.metres):""}`;
   view.innerHTML=`<h1>${esc(s.name)}</h1><p class="lede">${where}</p>
-   ${v?`${gallery}
-     
-     ${v.condition?`<p class="condline">${CONDITION_LABEL[v.condition]} (${when(v.taken_at||v.created_at)})</p>`:""}`
+   ${v?gallery
    :`<div class="done"><h2>No photo yet</h2><p>Be the first to show people what this stop looks like.</p></div>`}
+   <div class="shelfnow">
+    <p class="condline" id="condnow">${cond?`${CONDITION_LABEL[cond.condition]} (${when(cond.at)})`:"Nobody has said how the shelf looks yet."}</p>
+    <h2>How is the shelf today?</h2>
+    <div class="cond" id="shelfcond">
+     <button data-c="full" aria-pressed="false">Well stocked</button>
+     <button data-c="needs_books" aria-pressed="false">Needs books</button>
+     <button data-c="empty" aria-pressed="false">Empty</button>
+     <button data-c="damaged" aria-pressed="false">Wet or damaged</button>
+    </div>
+    <p class="small" id="condmsg" role="status">Tap one if you're there now. No photo needed.</p>
+   </div>
    <div class="found">
     <button class="big ${mine?"plain":"gold"}" id="foundit"${mine?" disabled":""}>${mine?"You found this one ✓":"I found it!"}</button>
     <p class="small" id="foundcount">${finds==null?"":finds?`Found by ${finds} ${finds===1?"person":"people"}`:"Nobody has found this one yet. Be the first!"}</p>
@@ -661,6 +674,16 @@ const SCREENS={
     $("#foundcount").textContent=`Well done! Found by ${data.count} ${data.count===1?"person":"people"}. You've found ${myFinds().length} book stop${myFinds().length>1?"s":""}.`; };
   view.querySelectorAll("[data-ph]").forEach(ph=>{const t=()=>ph.classList.toggle("zoomed"); ph.onclick=t; ph.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();t();}};});
   $("#addhere").onclick=()=>go("photo",s);
+  // Shelf condition with no photo (Ben, 13 Dec): one tap saves it, and the newest tap or photo wins.
+  view.querySelectorAll("#shelfcond button").forEach(b=>b.onclick=async()=>{
+   const btns=view.querySelectorAll("#shelfcond button"); btns.forEach(x=>x.disabled=true);
+   $("#condmsg").textContent="Saving…";
+   const {error}=await safe(sb.rpc("set_condition",{p_stop:s.id,p_condition:b.dataset.c,p_device:DEVICE}));
+   btns.forEach(x=>x.disabled=false);
+   if(error){ $("#condmsg").textContent=/too many/.test(error.message||"")?"That's a lot of updates for one day! Try again tomorrow.":"That didn't save. Check you have signal and tap again."; return; }
+   btns.forEach(x=>x.setAttribute("aria-pressed",String(x===b)));
+   $("#condnow").textContent=`${CONDITION_LABEL[b.dataset.c]} (just now)`;
+   $("#condmsg").textContent="Thank you! Everyone will see this now."; });
   view.querySelectorAll("[data-rv]").forEach(r=>r.onclick=async()=>{ r.disabled=true;
     const {error}=await sb.rpc("report_visit",{p_visit:r.dataset.rv,p_reason:"reported from stop page",p_device:DEVICE});
     if(error){ r.disabled=false; r.textContent="Report didn't send. Tap to try again"; return; }
