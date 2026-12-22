@@ -165,6 +165,11 @@ button:disabled{opacity:.6;cursor:wait}
 .cond button{min-height:56px;border:3px solid var(--ink);border-radius:12px;background:var(--paper);color:var(--ink);font:700 1rem var(--font);cursor:pointer;padding:8px}
 .cond button[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
 .condline{font-weight:700}
+/* Putting a stop on the map by hand: the pin stays in the middle and the map moves under it */
+.pinwrap{position:relative}
+.pinwrap #map{height:46vh;min-height:280px}
+.pinwrap .pin{position:absolute;left:50%;top:50%;width:46px;height:58px;transform:translate(-50%,-100%);z-index:2;pointer-events:none;filter:drop-shadow(0 3px 2px rgb(0 0 0 / .45))}
+.where{display:grid;gap:12px;border:2px solid var(--line);border-radius:14px;padding:14px}
 .shelfnow{display:grid;gap:10px;margin-block:18px}.shelfnow h2,.shelfnow p{margin:0}
 /* Photos waiting to send, and the home-screen tip */
 .waiting{background:#fff6d6;color:#1b1e22;border:2px solid #e0a400;border-radius:12px;padding:12px 14px;display:grid;gap:8px}
@@ -305,6 +310,14 @@ function deviceId(){
   return id;
 }
 const DEVICE=deviceId();
+// A private key, so only the phone that sent a photo can take it down again. The device id above can't do that job:
+// it is part of every photo's web address, so anyone could copy it. The database keeps only a scrambled form of this key.
+const KEY=(()=>{ let k=null; try{k=localStorage.getItem("swapstop-key");}catch(e){}
+  if(!k||!/^[a-f0-9]{48}$/.test(k)){ k=Array.from(crypto.getRandomValues(new Uint8Array(24)),b=>b.toString(16).padStart(2,"0")).join("");
+    try{localStorage.setItem("swapstop-key",k);}catch(e){} }
+  return k; })();
+const mySent=()=>{ try{ const a=JSON.parse(localStorage.getItem("swapstop-sent")||"[]"); return Array.isArray(a)?a:[]; }catch(e){ return []; } };
+const setSent=a=>{ try{ localStorage.setItem("swapstop-sent",JSON.stringify(a)); }catch(e){} };
 // "I found it": the stops this phone has found, kept on the phone (the database keeps the counts).
 const myFinds=()=>{ try{ const a=JSON.parse(localStorage.getItem("swapstop-found")||"[]"); return Array.isArray(a)?a:[]; }catch(e){ return []; } };
 const addFind=id=>{ const a=myFinds(); if(!a.includes(id)){ a.push(id); try{ localStorage.setItem("swapstop-found",JSON.stringify(a)); }catch(e){} } };
@@ -398,6 +411,10 @@ function rememberStop(s){
   const list=window.__allStops; if(list&&!list.some(x=>x.id===s.id)) list.push(s);
   try{ const c=JSON.parse(localStorage.getItem("swapstop-stops")||"null"); if(c&&Array.isArray(c.stops)&&!c.stops.some(x=>x.id===s.id)){ c.stops.push(s); localStorage.setItem("swapstop-stops",JSON.stringify(c)); } }catch(e){}
 }
+function forgetStop(id){
+  if(window.__allStops) window.__allStops=window.__allStops.filter(x=>x.id!==id);
+  try{ const c=JSON.parse(localStorage.getItem("swapstop-stops")||"null"); if(c&&Array.isArray(c.stops)){ c.stops=c.stops.filter(x=>x.id!==id); localStorage.setItem("swapstop-stops",JSON.stringify(c)); } }catch(e){}
+}
 const nearestFromCache=async(pt,n)=>(await getAllStops()).map(s=>({...s,metres:distance(pt,s)})).sort((a,b)=>a.metres-b.metres).slice(0,n);
 
 // ---- The background map. OpenFreeMap: free, no key, no usage limits, drawn on the phone (MapLibre).
@@ -483,7 +500,7 @@ async function sendVisit(v,progress){
     progress?.("Adding the stop to the map…");
     const n=v.newStop; let name=n.name, place=n.place||null;
     if(!name){ place=place||await placeFor(n); name=autoName(place,n.kind); }
-    const {data,error}=await safe(sb.rpc("add_stop",{p_name:name,p_kind:n.kind,p_place:place,p_lat:n.lat,p_lon:n.lon,p_device:DEVICE}));
+    const {data,error}=await safe(sb.rpc("add_stop",{p_name:name,p_kind:n.kind,p_place:place,p_lat:n.lat,p_lon:n.lon,p_device:DEVICE,p_key:KEY}));
     if(error||!data) throw Object.assign(new Error(/too many/.test(error?.message||"")?"toomanystops":"save"),{offline:!navigator.onLine});
     v.existing=!data.ok;
     v.stop=data.ok?{id:data.id,name,kind:n.kind,place,lat:n.lat,lon:n.lon}:{id:data.existing_id,name:data.existing_name,kind:n.kind};
@@ -498,12 +515,27 @@ async function sendVisit(v,progress){
     paths.push(path);
   }
   progress?.("Saving…");
-  const {data:vid,error}=await sb.rpc("add_visit",{p_stop:v.stop.id,p_paths:paths,p_note:null,p_device:DEVICE,p_taken:v.takenAt,p_condition:v.condition});
+  const {data:vid,error}=await sb.rpc("add_visit",{p_stop:v.stop.id,p_paths:paths,p_note:null,p_device:DEVICE,p_taken:v.takenAt,p_condition:v.condition,p_key:KEY});
   if(error) throw Object.assign(new Error(/too many/.test(error.message)?"toomany":"save"),{offline:!navigator.onLine});
   const chk=await sb.from("visits").select("id").eq("id",vid).maybeSingle();
   if(chk.error||!chk.data) throw new Error("confirm");
+  setSent([...mySent(),vid]);
   return vid;
 }
+// "Take it down": asks once, then hides the photos for everyone. If this phone also added the stop and nobody else
+// has used it, the stop comes off the map too. The database decides; it only listens to the phone that sent them.
+function wireTakeDown(btn,visit,stop){ btn.onclick=()=>{
+  const box=document.createElement("div"); box.className="done";
+  box.innerHTML=`<p><b>Take it down?</b> Nobody will see it on Swap Stop any more.</p>
+   <div class="row"><button class="big red" data-yes>Yes, take it down</button><button class="big plain" data-no>No, leave it</button></div><p class="small" data-say role="status"></p>`;
+  btn.hidden=true; (btn.closest("p")||btn).after(box);
+  box.querySelector("[data-no]").onclick=()=>{ box.remove(); btn.hidden=false; };
+  box.querySelector("[data-yes]").onclick=async e=>{ const y=e.currentTarget, say=box.querySelector("[data-say]"); y.disabled=true; say.textContent="Taking it down…";
+    const {data,error}=await safe(sb.rpc("remove_mine",{p_visit:visit,p_key:KEY}));
+    if(error||!data){ y.disabled=false; say.textContent="That didn't work. Check you have signal and tap again."; return; }
+    setSent(mySent().filter(x=>x!==visit)); if(data.stop_removed) forgetStop(stop.id);
+    history_=[["home"]]; go("takendown",{name:stop.name,stopGone:data.stop_removed}); };
+  box.scrollIntoView({block:"nearest"}); }; }
 let flushing=false;
 async function flushQueue(){
   if(flushing||!navigator.onLine) return; flushing=true;
@@ -634,8 +666,9 @@ const SCREENS={
   if(error) return oops("This stop didn't load. Check you have signal.",()=>go("stop",s,false));
   const v=visits[0];
   // Every visit's photos are shown, newest first: a new photo adds to the stop, it never replaces the older ones.
+  const sent=mySent();
   let pn=0; const gallery=visits.map((x,k)=>`${(x.photo_paths||[]).map(p=>{ pn++; return `<div class="photo" role="button" tabindex="0" data-ph aria-label="Photo ${pn} of this stop. Tap to make it bigger"><img src="${photoUrl(p)}" alt="Photo ${pn} of this stop"${k?' loading="lazy"':""}></div>`; }).join("")}
-     <p class="caption">${(x.photo_paths||[]).length>1?"Photos":"Photo"} taken ${when(x.taken_at||x.created_at)}.${k?"":" Tap a photo to make it bigger."} <button class="linkish" data-rv="${x.id}">Report ${(x.photo_paths||[]).length>1?"these photos":"this photo"}</button></p>`).join("");
+     <p class="caption">${(x.photo_paths||[]).length>1?"Photos":"Photo"} taken ${when(x.taken_at||x.created_at)}.${k?"":" Tap a photo to make it bigger."} ${sent.includes(x.id)?`You sent ${(x.photo_paths||[]).length>1?"these":"this"}. <button class="linkish" data-mine="${x.id}">Take ${(x.photo_paths||[]).length>1?"them":"it"} down</button>`:`<button class="linkish" data-rv="${x.id}">Report ${(x.photo_paths||[]).length>1?"these photos":"this photo"}</button>`}</p>`).join("");
   const {data:finds}=await safe(sb.rpc("stop_finds",{p_stop:s.id}));
   // Newest shelf condition from a photo visit OR a no-photo tap (migration 008). Falls back to the newest visit's.
   const {data:condRows}=await safe(sb.rpc("stop_condition",{p_stop:s.id}));
@@ -684,6 +717,7 @@ const SCREENS={
    btns.forEach(x=>x.setAttribute("aria-pressed",String(x===b)));
    $("#condnow").textContent=`${CONDITION_LABEL[b.dataset.c]} (just now)`;
    $("#condmsg").textContent="Thank you! Everyone will see this now."; });
+  view.querySelectorAll("[data-mine]").forEach(b=>wireTakeDown(b,b.dataset.mine,s));
   view.querySelectorAll("[data-rv]").forEach(r=>r.onclick=async()=>{ r.disabled=true;
     const {error}=await sb.rpc("report_visit",{p_visit:r.dataset.rv,p_reason:"reported from stop page",p_device:DEVICE});
     if(error){ r.disabled=false; r.textContent="Report didn't send. Tap to try again"; return; }
@@ -760,14 +794,23 @@ const SCREENS={
    <form id="wf"><label class="field" for="wq">Stop or village
     <input type="search" id="wq" placeholder="For example: Cubert" autocomplete="off" enterkeyhint="search"></label></form>
    <ul class="list" id="wl"></ul>
-   <p class="small">To add a stop that isn't on the map yet, you need to be standing at it, or use a photo that saved its location.</p>`;
+   <button class="big gold" id="wnew">It isn't on the map yet. Add it</button>`;
+  let at=null; // the village or postcode they typed, so the map can open there
+  $("#wnew").onclick=()=>go("newstop",{preset:files,lookNear:at});
   $("#wf").onsubmit=async e=>{ e.preventDefault(); const q=$("#wq").value.trim(); if(q.length<3) return;
-   const {data,error}=await sb.rpc("search_all",{p_q:q,p_lat:here?.lat??null,p_lon:here?.lon??null});
+   $("#wl").innerHTML='<li class="small">Looking…</li>';
+   const [{data,error},found]=await Promise.all([safe(sb.rpc("search_all",{p_q:q,p_lat:here?.lat??null,p_lon:here?.lon??null})),findPlaces(q)]);
+   at=found[0]||null;
    const places=(data||[]).filter(h=>h.hit==="place");
-   $("#wl").innerHTML=error?'<li class="small">The search didn\'t work. Check you have signal.</li>'
+   // Also the stops within about 5 miles of the village typed, whatever they are called.
+   if(at){ const r=await safe(sb.rpc("stops_near",{p_lat:at.lat,p_lon:at.lon,p_limit:6}));
+     (r.data||[]).filter(s=>s.metres<8000&&!places.some(h=>h.stop_id===s.id)).forEach(s=>places.push({stop_id:s.id,stop_name:s.name,
+       place:`${s.metres<800?"Less than half a mile":(s.metres/1609.344).toFixed(1)+" miles"} from ${at.name}`})); }
+   if(!$("#wl")) return; // they moved on while it was looking
+   $("#wl").innerHTML=error&&!places.length?'<li class="small">The search didn\'t work. Check you have signal.</li>'
     :places.length?places.map((h,i)=>`<li><button class="stop" data-i="${i}"><div class="thumb"><div class="shelf" style="background:var(--tint)"></div></div>
       <div><div class="name">${esc(h.stop_name)}</div>${h.place?`<div class="meta">${esc(h.place)}</div>`:""}</div></button></li>`).join("")
-    :'<li class="small">No stop with that name. Try just the village name.</li>';
+    :`<li class="small">${at?`There are no book stops near ${esc(at.label)} on the map yet. You can add this one below.`:"We couldn't find that. Try just the village name, or a postcode."}</li>`;
    $("#wl").querySelectorAll(".stop").forEach(b=>b.onclick=()=>{const h=places[+b.dataset.i]; toPhoto({id:h.stop_id,name:h.stop_name,place:h.place});});
   };
  },
@@ -789,8 +832,12 @@ const SCREENS={
   // A stop that isn't on the map yet: one photo, one tap for what it is, done. Nothing to type.
   // The phone works out where the stop is (watched in the background while the photo is taken) and what to call it.
   let files=opt?.preset?[...opt.preset]:[];
-  let photoPt=opt?.at||null, live=null, atStop=!photoPt, watching=false, denied=false;
-  let kind=null, place=null, askedFor=null, custom="", near=null, sending=false;
+  let photoPt=opt?.at||null, live=null, atStop=opt?.atStop??!(opt?.at||opt?.preset), watching=false, denied=false;
+  let kind=opt?.kind||null, place=null, askedFor=null, custom=opt?.custom||"", near=null, sending=false;
+  let byHand=!!opt?.byHand, village=opt?.village||null, whereNow=""; // village = the place they searched for on the map
+  // Off to the map and back: everything done so far is kept, whichever way they come back.
+  const toMap=()=>{ history_[history_.length-1][1]={at:photoPt,preset:files,kind,custom,atStop,byHand,village,lookNear:opt?.lookNear};
+    go("pinpoint",{start:pos(),near:opt?.lookNear||null}); };
   const pos=()=>photoPt||(atStop?live:null);
   const key=p=>`${p.lat.toFixed(4)},${p.lon.toFixed(4)}`;
   const name=()=>custom.trim()||autoName(place,kind);
@@ -805,14 +852,22 @@ const SCREENS={
        nb.innerHTML=`<label class="field" for="nname">Name of the stop<input type="search" id="nname" maxlength="80" autocomplete="off" placeholder="For example: Cubert bus shelter" value="${esc(custom)}"></label>`;
        $("#nname").oninput=e=>{custom=e.target.value;}; $("#nname").focus(); }; }
    const loc=$("#loc"); if(loc){
-     loc.innerHTML=p?"":denied?"Location is switched off for this page, so we can't tell where the stop is. Switch it on in your phone's settings and come back."
-       :!atStop?`This photo doesn't say where it was taken. <button class="linkish" id="imhere">I'm standing at the stop now</button>`:"Finding where you are…";
-     const ih=$("#imhere"); if(ih) ih.onclick=()=>{ atStop=true; watch(); located(); }; }
+     const html=!files.length?"":p?`<p><b>Where it will go:</b> ${byHand?"where you put the pin":photoPt?"where the photo was taken":"where you are standing now"}${place?`, in <b>${esc(place)}</b>`:""}.</p>
+        <button class="big plain" id="tomap">Check it or move it on the map</button>`
+      :!atStop?`<p><b>Where is this stop?</b> The photo doesn't say where it was taken.</p>
+        <button class="big gold" id="tomap">Show us on the map</button>
+        <button class="big plain" id="imhere">I'm standing next to it now</button>`
+      :`<p>${denied?"Location is switched off for this page, so we can't tell where the stop is.":"Finding where you are…"}</p>
+        <button class="big ${denied?"gold":"plain"}" id="tomap">Show us on the map instead</button>`;
+     if(html!==whereNow){ whereNow=html; loc.hidden=!html; loc.innerHTML=html;
+      const tm=$("#tomap"); if(tm) tm.onclick=toMap;
+      const ih=$("#imhere"); if(ih) ih.onclick=()=>{ atStop=true; watch(); located(); }; } }
   };
   const located=()=>{ const p=pos(); refresh(); if(!p) return;
    const k=key(p); if(askedFor===k) return; askedFor=k;
    nearestFromCache(p,1).then(l=>{ if(askedFor!==k) return; near=l[0]&&l[0].metres<150?l[0]:null; refresh(); }).catch(()=>{});
-   if(navigator.onLine) placeFor(p).then(x=>{ if(askedFor!==k) return; place=x; refresh(); });
+   if(village){ place=village; refresh(); }
+   else if(navigator.onLine) placeFor(p).then(x=>{ if(askedFor!==k) return; place=x; refresh(); });
   };
   const watch=()=>{ if(watching||!navigator.geolocation) return; watching=true;
    const id=navigator.geolocation.watchPosition(p=>{ const f={lat:p.coords.latitude,lon:p.coords.longitude,acc:p.coords.accuracy};
@@ -825,13 +880,14 @@ const SCREENS={
    const meta=await readExif(f).catch(()=>({}));
    try{ const blob=await shrink(f); files=[{blob,url:URL.createObjectURL(blob),taken:meta.taken||null}]; }
    catch(err){ $("#msg").textContent="That photo couldn't be opened. Try choosing it again."; return; }
+   byHand=false; village=null; askedFor=null; place=null;
    if(fromCamera){ photoPt=null; atStop=true; watch(); }
    else if(meta.gps){ photoPt=meta.gps; }
    else { photoPt=null; atStop=false; }
    render(); located();
   };
   const add=async()=>{ if(sending) return; const p=pos(), m=t=>{ const el=$("#msg"); if(el) el.textContent=t; };
-   if(!p) return m(atStop?"Your phone is still finding where you are. Give it a moment, then tap again.":"We need to know where the stop is. Tap \"I'm standing at the stop now\" above, or use a different photo.");
+   if(!p) return m(atStop?"Your phone is still finding where you are. Give it a moment, then tap again, or show us on the map.":"We need to know where the stop is. Tap \"Show us on the map\" above.");
    if(!photoPt&&p.acc>150) return m(`Your phone only knows where you are to within ${Math.round(p.acc)} metres. Step into the open, wait a moment, then tap again.`);
    sending=true; $("#addit").disabled=true;
    const nm=custom.trim()||(place?autoName(place,kind):null);
@@ -841,13 +897,13 @@ const SCREENS={
    const later=async()=>{ try{ await qPut(v); go("thanks",{name:"your new stop",queued:true}); }
      catch(e){ sending=false; $("#addit").disabled=false; m("There's no signal and the photo couldn't be kept on this phone. Try again when you have signal."); } };
    if(!navigator.onLine) return later();
-   try{ await sendVisit(v,m); go("thanks",{...v.stop,added:!v.existing,existing:v.existing}); }
+   try{ const visit=await sendVisit(v,m); go("thanks",{...v.stop,added:!v.existing,existing:v.existing,visit}); }
    catch(e){
     if(e.message==="toomanystops"||e.message==="toomany"){ sending=false; $("#addit").disabled=false;
       return m(e.message==="toomanystops"?"This phone has added a lot of stops today. Please try again tomorrow.":"This phone has sent a lot of photos in the last hour. Please try again later."); }
     later(); // almost always the signal dropping: keep it on the phone and send later
    } };
-  const render=()=>{
+  const render=()=>{ whereNow="";
    view.innerHTML=`<h1>Add a new book stop</h1>
     ${files.length?"":`<p class="lede">Take a photo of it. Your phone works out where it is and what to call it, so there's nothing to type.</p>
      <p>Stand back far enough to get the whole phone box or shelter in.</p>`}
@@ -865,18 +921,62 @@ const SCREENS={
       <button data-k="other" aria-pressed="${kind==="other"}">Something else</button>
      </div>
      <div id="namebox"></div>
-     <p id="loc" class="small" role="status"></p>
+     <div id="loc" class="where" aria-live="polite" hidden></div>
      <button class="big green" id="addit"${kind?"":" hidden"}>Add this stop to the map</button>
      <p class="small">By adding it, you agree Swap Stop can show your photo to everyone who uses it. It's still yours. Please leave out people and car number plates.</p>`:""}
     <p id="msg" class="small" role="status"></p>`;
    $("#ncam").onchange=e=>picked(e,true); $("#ngal").onchange=e=>picked(e,false);
-   const ag=$("#again"); if(ag) ag.onclick=()=>{ files=[]; photoPt=null; atStop=true; near=null; askedFor=null; render(); watch(); located(); };
+   const ag=$("#again"); if(ag) ag.onclick=()=>{ files=[]; photoPt=null; atStop=true; near=null; askedFor=null; byHand=false; village=null; place=null; render(); watch(); located(); };
    view.querySelectorAll("#kinds button").forEach(b=>b.onclick=()=>{ kind=b.dataset.k;
      view.querySelectorAll("#kinds button").forEach(x=>x.setAttribute("aria-pressed",String(x===b))); $("#addit").hidden=false; refresh(); });
    const a=$("#addit"); if(a) a.onclick=add;
    refresh();
   };
   render(); if(atStop) watch(); located();
+ },
+ pinpoint({start,near}){
+  // The pin stays in the middle and the map moves under it: nothing small to drag, and it works with one thumb.
+  view.innerHTML=`<h1>Where is the stop?</h1>
+   <form id="pf" role="search"><label class="field" for="pq">Type the town, village or postcode
+    <input type="search" id="pq" placeholder="For example: Zelah" autocomplete="off" enterkeyhint="search"></label>
+    <button class="big plain" type="submit" style="margin-top:12px">Go there on the map</button></form>
+   <div id="pfound" class="actions" role="status" hidden></div>
+   <p>Move the map until the point of the pin is on the stop. Use + and − to get closer.</p>
+   <div class="pinwrap"><div id="map" role="region" aria-label="Map. Move it until the pin in the middle is on the stop"></div>
+    <svg class="pin" viewBox="0 0 46 58" aria-hidden="true"><path d="M23 57C23 57 43 34 43 21A20 20 0 1 0 3 21C3 34 23 57 23 57Z" fill="#f2b705" stroke="#1b1e22" stroke-width="2.5"/><circle cx="23" cy="21" r="8" fill="#1f3550"/></svg></div>
+   <p id="msg" class="small" role="status">Red dots are stops already on the map.</p>
+   <button class="big green" id="pinok">The stop is here</button>
+   <button class="big plain" id="pinno">Go back without choosing</button>`;
+  if(window.__map){ try{ window.__map.remove(); }catch(e){} }
+  const map=L.map("map",{preferCanvas:true,zoomControl:true}); window.__map=map;
+  let looked=near&&near.name?near:null; // the last place they searched for
+  if(start) map.setView([start.lat,start.lon],17);
+  else if(near) map.setView([near.lat,near.lon],15);
+  else if(here) map.setView([here.lat,here.lon],12);
+  else map.fitBounds([[49.9,-6.4],[58.7,1.8]]);
+  addBaseMap(map);
+  leave=()=>{ try{ map.remove(); }catch(e){} if(window.__map===map) window.__map=null; };
+  getAllStops().then(stops=>{ if(window.__map!==map) return; const r=L.canvas({padding:.5});
+   for(const s of stops) L.circleMarker([s.lat,s.lon],{renderer:r,radius:7,weight:2,color:"#ffffff",fillColor:"#d6303b",fillOpacity:1,interactive:false}).addTo(map); });
+  const say=t=>{ $("#msg").textContent=t; };
+  const jump=(p,others)=>{ looked=p; map.setView([p.lat,p.lon],16,{animate:false}); const b=$("#pfound"); b.hidden=false;
+   b.innerHTML=`<p>The map is showing <b>${esc(p.label||p.name)}</b>.</p>${others.length?`<p class="small">Not that one? Try:</p>${others.map((o,i)=>`<button class="big plain" data-o="${i}">${esc(o.label)}</button>`).join("")}`:""}`;
+   b.querySelectorAll("[data-o]").forEach(x=>x.onclick=()=>jump(others[+x.dataset.o],[])); };
+  $("#pf").onsubmit=async e=>{ e.preventDefault(); const q=$("#pq").value.trim(); if(q.length<3) return; $("#pq").blur();
+   const b=$("#pfound"); b.hidden=false; b.textContent="Looking…";
+   const l=await findPlaces(q); if(window.__map!==map) return;
+   if(!l.length){ b.textContent=navigator.onLine?"We couldn't find a place called that. Check the spelling, or try the nearest town or a postcode.":"Looking up a place needs signal. You can still move the map."; return; }
+   jump(l[0],l.slice(1).filter(o=>o.label!==l[0].label)); };
+  $("#pinok").onclick=()=>{ const c=map.getCenter();
+   // From far out, a pin could be a mile wrong. Bring them in close first, then ask again.
+   if(map.getZoom()<15){ map.setView(c,16,{animate:false}); return say("We've moved in closer. Check the pin is right on the stop, then tap the green button again."); }
+   if(c.lat<49||c.lat>61||c.lng<-9||c.lng>2.5) return say("That's outside the UK. Move the map back to where the stop is.");
+   const at={lat:c.lat,lon:c.lng};
+   // They searched for the village and the pin is in it: use the name they know, not the parish. (Not for postcodes.)
+   const village=looked&&!/\d/.test(looked.name)&&distance(looked,at)<1600?looked.name:null;
+   history_.pop(); const prev=history_[history_.length-1]; prev[1]={...prev[1],at,atStop:false,byHand:true,village};
+   go(prev[0],prev[1],false); };
+  $("#pinno").onclick=()=>back.onclick();
  },
  photo(s){
   let files=s.preset?[...s.preset]:[];
@@ -928,7 +1028,7 @@ const SCREENS={
    const keepForLater=async()=>{ try{ await qPut(v); go("thanks",{...s,queued:true}); }
      catch(e){ btn.disabled=false; $("#msg").textContent="There's no signal and the photos couldn't be kept on this phone. Try again when you have signal."; } };
    if(!navigator.onLine) return keepForLater();
-   try{ await sendVisit(v,t=>{$("#msg").textContent=t;}); go("thanks",s); }
+   try{ const visit=await sendVisit(v,t=>{$("#msg").textContent=t;}); go("thanks",{...s,visit}); }
    catch(e){
     if(e.message==="toomany"){ btn.disabled=false; $("#msg").textContent="This phone has sent a lot of photos in the last hour. Please try again later."; return; }
     // Anything else here is almost always the signal dropping: keep them and send later.
@@ -943,8 +1043,18 @@ const SCREENS={
    <p>${s.added?`${esc(s.name)} is now on the map, with your photo.`:s.existing?`This stop was already on the map as ${esc(s.name)}, so your photo has been added to it.`:`Your photos of ${esc(s.name)} are saved. Anyone looking at this stop can see them now.`}</p>
    <p class="small">Now people heading here will know what to look for.</p></div>`)+`
    ${s.id?`<button class="big green" id="see">See ${esc(s.name)}</button>`:""}
-   <button class="big plain" id="h">Back to the start</button>`;
+   <button class="big plain" id="h">Back to the start</button>
+   ${s.visit&&!s.queued?`<button class="big plain" id="undo">Something's wrong. Take it down again</button>`:""}`;
+  const undo=$("#undo"); if(undo) wireTakeDown(undo,s.visit,s);
   const see=$("#see"); if(see) see.onclick=()=>{history_=[["home"]]; go("stop",s);};
+  $("#h").onclick=()=>{history_=[]; go("home");};
+ },
+ takendown({name,stopGone}){
+  view.innerHTML=`<div class="done"><h1>Taken down</h1>
+   <p>${stopGone?`${esc(name)} is off the map, and so is your photo. Other people's phones may keep showing the dot for a few hours.`:`Your photo is no longer shown at ${esc(name)}.`}</p></div>
+   <button class="big gold" id="readd">Add it again in the right place</button>
+   <button class="big plain" id="h">Back to the start</button>`;
+  $("#readd").onclick=()=>go("how");
   $("#h").onclick=()=>{history_=[]; go("home");};
  },
  about(){
@@ -952,9 +1062,9 @@ const SCREENS={
    <p class="lede">A map of the free book swaps in phone boxes and bus stops, so you can find them and go and see what's on the shelf.</p>
    <p class="credit"><b>Ben Perry</b>: book detective, phone box enthusiast, and possibly the only man in Britain who gets excited about bus shelters. He had the idea. His brother Mark built it. They are still arguing about who gets the credit. (It's Ben.)</p>
    <h2>Your photos</h2>
-   <p>When you add a photo, you agree Swap Stop can show it to everyone who uses it. The photo is still yours. Please only add photos you took yourself, and leave out people and car number plates. Anyone can report a photo, and reported photos are checked.</p>
+   <p>When you add a photo, you agree Swap Stop can show it to everyone who uses it. The photo is still yours. Please only add photos you took yourself, and leave out people and car number plates. Changed your mind, or put it in the wrong place? Open the stop on the phone you sent it from and tap "Take it down". Anyone can report a photo, and reported photos are checked.</p>
    <h2>Your privacy</h2>
-   <p>There are no accounts. Your phone keeps a random code so we can stop one phone sending too much at once, and it remembers which stops you've found. Before a photo is sent, the hidden location and camera details inside it are removed. Your location is only used to look up the stops near you, and Swap Stop doesn't save it. When you add a new stop, the stop's position is saved (that's how it gets on the map) and is sent to postcodes.io, a free UK service, to find the name of the place it's in. The towns, villages and postcodes you type into the search box are looked up there too.</p>
+   <p>There are no accounts. Your phone keeps two random codes, one so we can stop one phone sending too much at once and one so that only you can take your photos down, and it remembers which stops you've found. Before a photo is sent, the hidden location and camera details inside it are removed. Your location is only used to look up the stops near you, and Swap Stop doesn't save it. When you add a new stop, the stop's position is saved (that's how it gets on the map) and is sent to postcodes.io, a free UK service, to find the name of the place it's in. The towns, villages and postcodes you type into the search box are looked up there too.</p>
    <h2>Map data</h2>
    <p>The map is drawn by <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a>. The map and most stop locations come from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>, © OpenStreetMap contributors, available under the <a href="https://opendatacommons.org/licenses/odbl/" target="_blank" rel="noopener">Open Database License</a>. Our list of stops, including ones added by Swap Stop users, is shared under the same licence.</p>
    <button class="big plain" id="dlstops">Download the list of stops</button>
@@ -1059,14 +1169,16 @@ const SCREENS={
      <ul class="list">${near.map((s,i)=>`<li><button class="stop" data-n="${i}"><div class="thumb">${thumb(s.latest_photo)}</div>
       <div><div class="name">${esc(s.name)}</div><div class="meta"><span class="dist">${far(s.metres)} from ${esc(at.name)}</span></div>
       <div class="meta">${esc(KIND_LABEL[s.kind]||"")}${s.place?", "+esc(s.place):""}</div></div></button></li>`).join("")}</ul>`
-    :`<div class="done"><h2>No book stops near ${esc(at.label)} yet</h2><p>Know of one there? You can add it to the map when you're standing at it.</p></div>`):""}
+    :`<div class="done"><h2>No book stops near ${esc(at.label)} yet</h2><p>Know of one there? You can add it to the map.</p></div>`):""}
    ${byName.length?`<h2>${at?"Stops with that in their name":"Stops with that name"}</h2><ul class="list">${byName.map((h,i)=>`<li><button class="stop" data-i="${i}">
      <div class="thumb"><div class="shelf" style="background:var(--tint)"></div></div>
      <div><div class="name">${hl(h.stop_name)}</div>${h.place?`<div class="meta">${hl(h.place)}</div>`:""}
      ${h.metres!=null?`<div class="meta"><span class="dist">${dist(h.metres)}</span></div>`:""}</div></button></li>`).join("")}</ul>`:""}
    ${!at&&!byName.length?`<div class="done"><h2>Nothing found</h2><p>We couldn't find a place or a stop called that. Check the spelling, or try the nearest town or a postcode.</p></div>`:""}
    ${others.length?`<p style="font-weight:700">Did you mean a different ${esc(at.name)}?</p><div class="actions">${others.map((o,i)=>`<button class="big plain" data-o="${i}">${esc(o.label)}</button>`).join("")}</div>`:""}
+   <button class="big gold" id="notlisted">Can't see your book stop? Add it to the map</button>
    <button class="big plain" id="again">Search again</button>`;
+  $("#notlisted").onclick=()=>go("newstop",{lookNear:at});
   view.querySelectorAll("[data-n]").forEach(b=>b.onclick=()=>{ const s=near[+b.dataset.n]; go("stop",{...s,metres:here?distance(here,s):null}); });
   view.querySelectorAll("[data-i]").forEach(b=>b.onclick=async()=>{ const h=byName[+b.dataset.i];
    const {data:s}=await sb.from("stops").select("id,name,kind,place,lat,lon").eq("id",h.stop_id).maybeSingle();
